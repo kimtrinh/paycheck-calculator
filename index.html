@@ -1462,6 +1462,11 @@ function auditPaycheck() {
   renderIssues(issues);
 }
 
+function localDateKey(d) {
+  // Use local date components to avoid UTC rollover for evening shifts
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+
 function compareScheduleToEptr() {
   const issues = [];
 
@@ -1493,7 +1498,7 @@ function compareScheduleToEptr() {
     const d = parseDateStr(g.baseDate);
     if (d) {
       // Store as YYYY-MM-DD for comparison
-      eptrDates.add(d.toISOString().slice(0, 10));
+      eptrDates.add(localDateKey(d));
     }
   }
 
@@ -1501,7 +1506,7 @@ function compareScheduleToEptr() {
   const missingDates = [];
   for (const ev of clinicalScheduled) {
     const evDate = new Date(ev.dtstart);
-    const dateKey = evDate.toISOString().slice(0, 10);
+    const dateKey = localDateKey(evDate);
     if (!eptrDates.has(dateKey)) {
       const dayNames = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
       const dayName = dayNames[evDate.getDay()];
@@ -1524,13 +1529,13 @@ function compareScheduleToEptr() {
   // Also check if ePTR has shifts that aren't on the schedule (possible error)
   const scheduledDateSet = new Set();
   for (const ev of clinicalScheduled) {
-    scheduledDateSet.add(new Date(ev.dtstart).toISOString().slice(0, 10));
+    scheduledDateSet.add(localDateKey(new Date(ev.dtstart)));
   }
 
   const extraEptrDates = [];
   for (const g of clinicalShifts) {
     const d = parseDateStr(g.baseDate);
-    if (d && !scheduledDateSet.has(d.toISOString().slice(0, 10))) {
+    if (d && !scheduledDateSet.has(localDateKey(d))) {
       extraEptrDates.push(g.baseDate);
     }
   }
