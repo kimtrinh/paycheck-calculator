@@ -406,21 +406,33 @@
 const CONFIG = {
   hoursPerYear: 2080,
   multipliers: { day: 1.0, evening: 1.2, weekend: 1.2, overnight: 1.5 },
-  // TRC code → pay category (from Kaiser ePTR)
+  // TRC code → pay category (from Kaiser ePTR).
+  // WD/WEV/WKN/WO/ET/H/VAC/SL are confirmed against real ePTR exports.
+  // EL, IW and PET are the codes the ED payroll office asks us to report
+  // (see the PPE payroll reminders); their exact ePTR spelling is unconfirmed,
+  // so if they arrive under a different token parseTrc() flags them as unknown
+  // rather than guessing. AT (administrative time) is deliberately absent — it
+  // does not apply to this physician.
   trcMap: {
     'WD': 'day', 'WEV': 'evening', 'WKN': 'weekend', 'WO': 'overnight',
-    'ET': 'education', 'H': 'holiday', 'VAC': 'vacation', 'SL': 'sick'
+    'ET': 'education', 'PET': 'paidEt', 'EL': 'edLeave', 'IW': 'indirect',
+    'H': 'holiday', 'VAC': 'vacation', 'SL': 'sick'
   },
   // Pay categories in display order
   shiftCategories: ['day', 'evening', 'weekend', 'overnight'],
   leaveCategories: [
     { key: 'education', label: 'ED 1/2 (Education)', trc: 'ET' },
+    { key: 'paidEt', label: 'PET (Paid ET)', trc: 'PET' },
     { key: 'holiday', label: 'Holiday Pay', trc: 'H' },
-    { key: 'edLeave', label: 'Ed Leave', trc: null },
+    { key: 'edLeave', label: 'Ed Leave (EL)', trc: 'EL' },
     { key: 'vacation', label: 'Vacation', trc: 'VAC' },
     { key: 'sick', label: 'Sick Leave', trc: 'SL' },
-    { key: 'indirect', label: 'Indirect Work', trc: null }
-  ]
+    { key: 'indirect', label: 'Indirect Work (IW)', trc: 'IW' }
+  ],
+  // PET is the mandatory paid education shift that satisfies the annual ET
+  // requirement. The 12 h figure is UNCONFIRMED — it is only used to show
+  // progress against the yearly requirement, never to change pay.
+  petAnnualTargetHours: 12
 };
 
 // ===== SHIFT DATABASE =====
@@ -438,6 +450,7 @@ const SHIFTS = [
   { name: 'OMC - 7p-7a',        loc: 'omc', start: 19, end: 31, hours: 12 },
   { name: 'OMC - (1) 8p-8a',    loc: 'omc', start: 20, end: 32, hours: 12 },
   { name: 'OMC - (2) 8p-8a',    loc: 'omc', start: 20, end: 32, hours: 12 },
+  { name: 'OMC - 9p-7a',        loc: 'omc', start: 21, end: 31, hours: 10 },
   { name: 'OMC - 10p-8a',       loc: 'omc', start: 22, end: 32, hours: 10 },
   { name: 'OMC - PITT 7a-7p',   loc: 'omc', start: 7,  end: 19, hours: 12 },
   { name: 'OMC - PITT 7p-7a',   loc: 'omc', start: 19, end: 31, hours: 12 },
@@ -456,6 +469,7 @@ const SHIFTS = [
   { name: 'FMC - Blue 1p-11p',     loc: 'fmc', start: 13, end: 23, hours: 10 },
   { name: 'FMC - Red 2p-12a',      loc: 'fmc', start: 14, end: 24, hours: 10 },
   { name: 'FMC - Blue 3p-1a',      loc: 'fmc', start: 15, end: 25, hours: 10 },
+  { name: 'FMC - Red 6p-6a',       loc: 'fmc', start: 18, end: 30, hours: 12 },
   { name: 'FMC - Red (1) 8p-8a',   loc: 'fmc', start: 20, end: 32, hours: 12 },
   { name: 'FMC - Blue (2) 8p-8a',  loc: 'fmc', start: 20, end: 32, hours: 12 },
   { name: 'FMC - Blue 9p-7a',      loc: 'fmc', start: 21, end: 31, hours: 10 },
@@ -478,6 +492,8 @@ let groupedShifts = []; // grouped into actual shifts worked
 let hours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
 let leaveHours = {};
 let summaryWs = null;
+let unknownTrcEntries = []; // ePTR rows whose TRC we do not recognise — never paid, always surfaced
+let excludedDodShifts = []; // QGenda DOD blocks left out of the schedule comparison
 let scheduledShifts = []; // from QGenda iCal
 let payPeriodStart = null; // detected from ePTR
 let payPeriodEnd = null;
@@ -486,6 +502,55 @@ CONFIG.leaveCategories.forEach(l => leaveHours[l.key] = 0);
 // ===== HELPERS =====
 const $ = id => document.getElementById(id);
 const fmt = n => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+// ===== TRC PARSING =====
+// A TRC cell looks like ".5WD", "1ET", "1.5WO" — a session count (1 W = 4 h)
+// followed by the code. Codes are matched LONGEST FIRST and the whole cell must
+// match, for two reasons:
+//   * "PET" must never be read as "ET". An unanchored alternation that lists ET
+//     first matches the trailing "ET" of "1PET" and silently books paid-ET hours
+//     as ordinary education time.
+//   * An unrecognised code must stay unrecognised. This used to fall back to
+//     'day', so any code the list did not know — EL, IW, PET, anything new —
+//     was silently paid as regular day work at 1.0x. Now it is reported.
+const TRC_CODES = Object.keys(CONFIG.trcMap).sort((a, b) => b.length - a.length);
+const TRC_RE = new RegExp('^\\s*[\\d.]*\\s*(' + TRC_CODES.join('|') + ')\\s*$', 'i');
+
+// Returns { code, category }. category is 'unknown' when the cell does not
+// resolve to a known TRC; unknown hours are excluded from pay and raise an audit issue.
+function parseTrc(raw) {
+  const text = (raw || '').trim();
+  const m = text.match(TRC_RE);
+  if (!m) return { code: text.toUpperCase(), category: 'unknown' };
+  const code = m[1].toUpperCase();
+  return { code, category: CONFIG.trcMap[code] || 'unknown' };
+}
+
+// ===== PAY PERIODS =====
+// Pay periods run 14 days and end on a Sunday. PPE 12/20/2026 is a confirmed
+// anchor from the ED payroll office's reminders (PPE 11/22, PPE 12/06 and
+// PPE 12/20 all line up on it), so every other period is that date plus or
+// minus a whole number of 14-day steps.
+const PPE_ANCHOR = new Date(2026, 11, 20); // 20 Dec 2026, local midnight
+const MS_PER_DAY = 86400000;
+
+// The 14-day period containing `date`, as { start, end } at local midnight.
+function payPeriodFor(date) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  // Round, not truncate: a DST change makes the gap 13.96 or 14.04 days.
+  const steps = Math.ceil(Math.round((d - PPE_ANCHOR) / MS_PER_DAY) / 14);
+  const end = new Date(PPE_ANCHOR);
+  end.setDate(end.getDate() + steps * 14);
+  const start = new Date(end);
+  start.setDate(start.getDate() - 13);
+  return { start, end };
+}
+
+// DOD (Doctor of the Day) blocks overlay real shifts on the QGenda calendar:
+// several can share one date with a clinical shift, and some fall on dates with
+// no ED shift at all. Counting them inflates the expected-shift count and raises
+// false "missing from ePTR" alerts, so they are excluded and reported separately.
+const DOD_PATTERN = /\bDOD\b/i;
 
 function getCategoryLabel(cat) {
   return { day: 'Work Day', evening: 'Work Eve', weekend: 'Work Wknd', overnight: 'Work ON' }[cat] || cat;
@@ -499,7 +564,9 @@ function getCategoryColor(cat) {
   }[cat] || 'text-gray-700';
 }
 
-const RULE_LEAVE_KEYS = ['education', 'vacation', 'sick', 'edLeave'];
+// PET is paid education time, so it is grouped with ET for the W-count rule.
+// If payroll treats it differently, drop 'paidEt' from this list.
+const RULE_LEAVE_KEYS = ['education', 'paidEt', 'vacation', 'sick', 'edLeave'];
 function getRuleLeaveHours() {
   return RULE_LEAVE_KEYS.reduce((sum, k) => sum + (leaveHours[k] || 0), 0);
 }
@@ -628,10 +695,8 @@ async function processFile(file) {
 
       if (!dateStr || isNaN(hrs) || hrs <= 0) continue;
 
-      // Parse TRC code (e.g., "1.5WO", ".5WD", "1WEV", "2H", "1ET")
-      const trcMatch = trc.match(/[\d.]*\s*(WD|WEV|WKN|WO|ET|H|VAC|SL)/i);
-      const trcCode = trcMatch ? trcMatch[1].toUpperCase() : '';
-      const payCat = CONFIG.trcMap[trcCode] || 'day';
+      // Parse TRC code (e.g., "1.5WO", ".5WD", "1WEV", "2H", "1ET", "1PET")
+      const { code: trcCode, category: payCat } = parseTrc(trc);
 
       parsed.push({
         date: dateStr,
@@ -823,23 +888,35 @@ function loadParsedShifts(parsed) {
   hours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
   CONFIG.leaveCategories.forEach(l => leaveHours[l.key] = 0);
 
+  unknownTrcEntries = [];
   shifts.forEach(s => {
     if (leaveHours.hasOwnProperty(s.payCategory)) {
       leaveHours[s.payCategory] += s.hours;
     } else if (hours.hasOwnProperty(s.payCategory)) {
       hours[s.payCategory] += s.hours;
+    } else {
+      // Unrecognised TRC: deliberately not added to any pay bucket. Reported by
+      // auditPaycheck() so it is questioned rather than silently paid as day time.
+      unknownTrcEntries.push(s);
     }
   });
 
   // Detect pay period date range from ePTR entries
   const allDates = parsed.map(s => parseDateStr(s.date.replace(/F$/, ''))).filter(d => d);
   if (allDates.length > 0) {
-    payPeriodStart = new Date(Math.min(...allDates));
-    payPeriodEnd = new Date(Math.max(...allDates));
-    // Display pay period
+    // Use the real 14-day period, not just the span of days actually worked.
+    // Those differ whenever the first or last day of the period was a day off,
+    // and the gap is exactly where a shift the clerk never entered would hide:
+    // a window built from worked dates alone can never flag a missing shift at
+    // the edge of the period, because it does not reach that far.
+    const firstWorked = new Date(Math.min(...allDates));
+    const lastWorked = new Date(Math.max(...allDates));
+    payPeriodStart = payPeriodFor(firstWorked).start;
+    payPeriodEnd = payPeriodFor(lastWorked).end;
     const fmtD = d => `${d.getMonth()+1}/${d.getDate()}`;
     $('ppRange').textContent = `${fmtD(payPeriodStart)} – ${fmtD(payPeriodEnd)}`;
     $('ppRange').className = 'px-3 py-2 text-lg font-medium text-gray-900';
+    $('ppRange').title = `Worked days on this ePTR: ${fmtD(firstWorked)} – ${fmtD(lastWorked)}`;
   }
 
   groupedShifts = groupIntoShifts(parsed);
@@ -889,6 +966,9 @@ function groupIntoShifts(entries) {
     const isEducation = /ET\s*[-–]?\s*Education/i.test(g.type) || /ET\s*[-–]?\s*Education/i.test(g.shiftId);
     const isHoliday = /Holiday/i.test(g.type) || /Holiday/i.test(g.shiftId);
     const isGCN = location === 'gcn';
+    // DOD is a scheduling role, not an ED commitment shift. It is not expected on
+    // the ePTR, but if it ever turns up it must not be counted as a clinical shift.
+    const isDod = DOD_PATTERN.test(g.shiftId || '') || DOD_PATTERN.test(g.type || '');
 
     // Check if this is a partial shift (starts at pay period boundary)
     // F-flagged entries with start >= 24 on the first date of the period suggest continuation
@@ -908,7 +988,7 @@ function groupIntoShifts(entries) {
     // Identify the shift using hours as ground truth
     // For partial shifts, try matching with the actual start time from the shift ID
     let matchedShift = null;
-    if (!isEducation && !isHoliday && !isGCN && minStart !== Infinity) {
+    if (!isEducation && !isHoliday && !isGCN && !isDod && minStart !== Infinity) {
       if (isPartial) {
         // Partial shift: hours are truncated, so try to match using start time from shift ID instead
         // Parse shift ID like "FON 2000-0800" to get actual shift start (20) and end (08/32)
@@ -932,7 +1012,7 @@ function groupIntoShifts(entries) {
       minStart: minStart !== Infinity ? minStart : null,
       maxEnd: maxEnd || null,
       location,
-      isEducation, isHoliday, isGCN,
+      isEducation, isHoliday, isGCN, isDod,
       isPartial,
       breakdown,
       matchedShift,
@@ -1124,11 +1204,12 @@ function initManualGrid() {
     { key: 'weekend', label: 'Weekend Hours (WKN)', placeholder: 'e.g. 16' },
     { key: 'overnight', label: 'Overnight Hours (WO)', placeholder: 'e.g. 24' },
     { key: 'education', label: 'Education Hours (ET)', placeholder: 'e.g. 8' },
+    { key: 'paidEt', label: 'Paid ET Hours (PET)', placeholder: 'e.g. 0' },
     { key: 'holiday', label: 'Holiday Hours (H)', placeholder: 'e.g. 0' },
     { key: 'vacation', label: 'Vacation Hours (VAC)', placeholder: 'e.g. 0' },
     { key: 'sick', label: 'Sick Hours (SL)', placeholder: 'e.g. 0' },
-    { key: 'edLeave', label: 'Ed Leave Hours', placeholder: 'e.g. 0' },
-    { key: 'indirect', label: 'Indirect Work Hours', placeholder: 'e.g. 0' }
+    { key: 'edLeave', label: 'Ed Leave Hours (EL)', placeholder: 'e.g. 0' },
+    { key: 'indirect', label: 'Indirect Work Hours (IW)', placeholder: 'e.g. 0' }
   ];
   cats.forEach(c => {
     const div = document.createElement('div');
@@ -1150,6 +1231,7 @@ function processManual() {
     overnight: parseFloat($('manual_overnight')?.value) || 0
   };
   leaveHours.education = parseFloat($('manual_education')?.value) || 0;
+  leaveHours.paidEt = parseFloat($('manual_paidEt')?.value) || 0;
   leaveHours.holiday = parseFloat($('manual_holiday')?.value) || 0;
   leaveHours.vacation = parseFloat($('manual_vacation')?.value) || 0;
   leaveHours.sick = parseFloat($('manual_sick')?.value) || 0;
@@ -1157,6 +1239,7 @@ function processManual() {
   leaveHours.indirect = parseFloat($('manual_indirect')?.value) || 0;
   shifts = []; // no individual shifts in manual mode
   summaryWs = null;
+  unknownTrcEntries = []; // manual entry has no TRC codes to misread
   recalculate();
 }
 
@@ -1295,7 +1378,7 @@ function auditPaycheck() {
   const issues = []; // { severity: 'red'|'yellow', message, detail }
 
   // Count clinical shifts (not education, not holiday, not GCN)
-  const clinicalShifts = groupedShifts.filter(g => !g.isEducation && !g.isHoliday && !g.isGCN);
+  const clinicalShifts = groupedShifts.filter(g => !g.isEducation && !g.isHoliday && !g.isGCN && !g.isDod);
   const totalWorkHours = Object.values(hours).reduce((s,h) => s + h, 0);
   const ruleLeaveHours = getRuleLeaveHours();
   const totalWorkWs = totalWorkHours / 4;
@@ -1308,6 +1391,30 @@ function auditPaycheck() {
       severity: 'red',
       message: 'Missing Education Time (ET)',
       detail: `You worked ${totalWorkHours}h this pay period but no ET hours are on the ePTR. You should receive 8h ET (2 W\'s) if you worked at least 1 hour.`
+    });
+  }
+
+  // 1b. Unrecognised TRC codes. These are excluded from pay on purpose: booking an
+  // unknown code as day time would quietly overstate the paycheck.
+  if (unknownTrcEntries.length > 0) {
+    const unknownHours = unknownTrcEntries.reduce((s, e) => s + e.hours, 0);
+    const seen = [...new Set(unknownTrcEntries.map(e => e.trcRaw || '(blank)'))].join(', ');
+    const dates = unknownTrcEntries.map(e => `${e.date} — ${e.trcRaw || '(blank)'} ${e.hours}h`).join('; ');
+    issues.push({
+      severity: 'red',
+      message: `${unknownTrcEntries.length} entr${unknownTrcEntries.length > 1 ? 'ies' : 'y'} with an unrecognised TRC (${unknownHours}h not counted)`,
+      detail: `These TRC codes are not in the calculator's table, so their hours are left out of the totals rather than guessed at: ${seen}. Affected rows: ${dates}. Check the code against your ePTR and add it to CONFIG.trcMap.`
+    });
+  }
+
+  // 1c. PET is the mandatory once-a-year paid education shift. The calculator only
+  // ever sees one pay period, so it cannot track the annual total — it just notes
+  // what landed in this period against the requirement.
+  if ((leaveHours.paidEt || 0) > 0) {
+    issues.push({
+      severity: 'yellow',
+      message: `PET recorded this period: ${leaveHours.paidEt}h`,
+      detail: `PET is the mandatory paid education shift that satisfies the yearly ET requirement, believed to be about ${CONFIG.petAnnualTargetHours}h a year (unconfirmed — worth checking with payroll). This page only sees one pay period, so it cannot tell you your annual running total.`
     });
   }
 
@@ -1486,14 +1593,31 @@ function compareScheduleToEptr() {
     return evDate >= ppStart && evDate <= ppEnd;
   });
 
-  const clinicalScheduled = scheduledInPeriod.filter(ev => !nonClinicalPatterns.test(ev.summary || ''));
-  const nonClinicalScheduled = scheduledInPeriod.filter(ev => nonClinicalPatterns.test(ev.summary || ''));
+  // DOD blocks are dropped before anything else — see DOD_PATTERN. They are kept
+  // in excludedDodShifts so the exclusion is visible rather than silent.
+  excludedDodShifts = scheduledInPeriod.filter(ev => DOD_PATTERN.test(ev.summary || ''));
+  const rosteredInPeriod = scheduledInPeriod.filter(ev => !DOD_PATTERN.test(ev.summary || ''));
+
+  const clinicalScheduled = rosteredInPeriod.filter(ev => !nonClinicalPatterns.test(ev.summary || ''));
+  const nonClinicalScheduled = rosteredInPeriod.filter(ev => nonClinicalPatterns.test(ev.summary || ''));
+
+  if (excludedDodShifts.length > 0) {
+    const dodList = excludedDodShifts.map(ev => {
+      const d = new Date(ev.dtstart);
+      return `${d.getMonth()+1}/${d.getDate()} (${ev.summary || 'DOD'})`;
+    }).join(', ');
+    issues.push({
+      severity: 'yellow',
+      message: `${excludedDodShifts.length} DOD block${excludedDodShifts.length > 1 ? 's' : ''} excluded from the comparison`,
+      detail: `DOD blocks are not counted as clinical shifts and are not expected on the ePTR: ${dodList}. They are listed here only so you can see they were read and left out.`
+    });
+  }
 
   if (clinicalScheduled.length === 0) return issues; // no scheduled clinical shifts to compare
 
   // Build ePTR dates set (base dates of grouped clinical shifts)
   const eptrDates = new Set();
-  const clinicalShifts = groupedShifts.filter(g => !g.isEducation && !g.isHoliday && !g.isGCN);
+  const clinicalShifts = groupedShifts.filter(g => !g.isEducation && !g.isHoliday && !g.isGCN && !g.isDod);
   for (const g of clinicalShifts) {
     const d = parseDateStr(g.baseDate);
     if (d) {
