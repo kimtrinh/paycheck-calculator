@@ -20,9 +20,34 @@
 <div class="max-w-4xl mx-auto px-4 py-8">
 
   <!-- Header -->
-  <div class="text-center mb-8">
-    <h1 class="text-3xl font-bold text-gray-900">ePTR Paycheck Calculator</h1>
-    <p class="text-gray-500 mt-1">Upload your Kaiser ePTR .xls file to auto-calculate your paycheck</p>
+  <div class="text-center mb-6">
+    <h1 class="text-2xl sm:text-3xl font-bold text-gray-900 tracking-tight">ePTR Paycheck Calculator</h1>
+    <p class="text-sm sm:text-base text-gray-500 mt-1">Upload your Kaiser ePTR .xls file to auto-calculate your paycheck</p>
+  </div>
+
+  <!-- Summary: the figures you came for, before any of the detail.
+       Hidden until a file is loaded. -->
+  <div id="summaryBar" class="hidden mb-6 fade-in">
+    <div class="bg-white rounded-xl shadow-sm border overflow-hidden">
+      <div class="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-gray-100">
+        <div class="px-4 py-3">
+          <div class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Pay period</div>
+          <div id="sumPeriod" class="text-base font-semibold text-gray-900 mt-0.5 tabular-nums">&mdash;</div>
+        </div>
+        <div class="px-4 py-3">
+          <div class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Total W&rsquo;s</div>
+          <div id="sumWs" class="text-base font-semibold text-gray-900 mt-0.5 tabular-nums">&mdash;</div>
+        </div>
+        <div class="px-4 py-3">
+          <div class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Estimated gross</div>
+          <div id="sumPay" class="text-base font-semibold text-gray-900 mt-0.5 tabular-nums">&mdash;</div>
+        </div>
+        <a id="sumIssues" href="#issuesSection" class="px-4 py-3 block hover:bg-gray-50 transition-colors">
+          <div class="text-[11px] font-medium uppercase tracking-wide text-gray-400">Issues found</div>
+          <div id="sumIssuesVal" class="text-base font-semibold text-gray-900 mt-0.5">&mdash;</div>
+        </a>
+      </div>
+    </div>
   </div>
 
 
@@ -113,7 +138,8 @@
         <option value="5/10">5/10</option>
         <option value="perDiem">Per Diem</option>
       </select>
-      <p class="text-xs text-gray-400 mt-0.5" id="scheduleMinLabel">Min 16 W's/pay period</p>
+      <p class="text-xs text-gray-600 mt-1" id="scheduleMinLabel">Min 16 W's/PP &middot; target 20 W's/PP</p>
+      <p class="text-[11px] text-gray-400 mt-0.5">Must match your FTE</p>
     </div>
     <div class="flex-1 min-w-[160px] hidden" id="perDiemFahWrap">
       <label class="block text-sm font-medium text-gray-700 mb-1">FAH (Hours)</label>
@@ -129,7 +155,7 @@
              oninput="saveExpectedShifts(); runAuditIfReady()">
       <p class="text-xs text-gray-400 mt-0.5">How many clinical shifts you actually worked</p>
     </div>
-    <div class="flex-1 min-w-[200px]">
+    <div class="flex-1 min-w-[200px]" id="ppRangeWrap">
       <label class="block text-sm font-medium text-gray-700 mb-1">Pay Period</label>
       <div id="ppRange" class="px-3 py-2 text-lg text-gray-500">Upload ePTR to auto-detect</div>
     </div>
@@ -221,7 +247,7 @@
       </div>
     </div>
     <div class="overflow-x-auto">
-      <table class="w-full text-sm">
+      <table class="w-full text-sm min-w-[34rem]">
         <thead class="bg-gray-50">
           <tr>
             <th class="px-4 py-2 text-left font-medium text-gray-600">Date</th>
@@ -317,7 +343,7 @@
     </button>
     <div id="shiftsBody" class="border-t">
       <div class="overflow-x-auto">
-        <table class="w-full text-sm">
+        <table class="w-full text-sm min-w-[34rem]">
           <thead class="bg-gray-50">
             <tr>
               <th class="px-4 py-2 text-left font-medium text-gray-600">Date</th>
@@ -341,7 +367,7 @@
       <p id="resultsSubtitle" class="text-xs text-gray-400 mt-0.5"></p>
     </div>
     <div class="overflow-x-auto">
-      <table class="w-full text-sm">
+      <table class="w-full text-sm min-w-[34rem]">
         <thead class="bg-gray-50">
           <tr>
             <th class="px-6 py-3 text-left font-medium text-gray-600">Category</th>
@@ -434,7 +460,10 @@ const CONFIG = {
   // PET is the mandatory paid education shift that satisfies the annual ET
   // requirement. The 12 h figure is UNCONFIRMED — it is only used to show
   // progress against the yearly requirement, never to change pay.
-  petAnnualTargetHours: 12
+  // The department's PET roster is laid out as PET #1 and PET #2 per physician,
+  // each typically a 10- or 12-hour session (some split into 2-hour blocks).
+  // So the yearly requirement is two PETs, not a single 12-hour one.
+  petAnnualTargetSessions: 2
 };
 
 // ===== SHIFT DATABASE =====
@@ -1384,7 +1413,7 @@ function recalculate() {
     tr.innerHTML = `
       <td class="px-6 py-2 font-medium">${r.label}</td>
       <td class="px-6 py-2 text-right font-mono">${r.hours.toFixed(1)}</td>
-      <td class="px-6 py-2 text-right font-mono text-gray-400">${r.ws.toFixed(2)}</td>
+      <td class="px-6 py-2 text-right font-mono tabular-nums text-gray-600">${r.ws.toFixed(2)}</td>
       <td class="px-6 py-2 text-right font-mono">${fmt(r.rate)}</td>
       <td class="px-6 py-2 text-right">${r.mult.toFixed(1)}×</td>
       <td class="px-6 py-2 text-right font-mono font-medium">${fmt(r.pay)}</td>
@@ -1396,6 +1425,13 @@ function recalculate() {
   $('totalWs').textContent = totalW.toFixed(2);
   $('totalPay').textContent = fmt(totalP);
   $('resultsSubtitle').textContent = `Base rate: ${fmt(baseRate)}/hr (${fmt(salary)}/mo × 12 ÷ ${CONFIG.hoursPerYear})`;
+
+  // Mirror the headline figures into the summary strip at the top of the page.
+  $('summaryBar').classList.remove('hidden');
+  $('ppRangeWrap').classList.add('hidden');   // shown in the summary strip instead
+  $('sumPeriod').textContent = ($('ppRange').textContent || '').trim() || '\u2014';
+  $('sumWs').textContent = totalW.toFixed(2);
+  $('sumPay').textContent = fmt(totalP);
 
   // Cross-check with summary table
   if (summaryWs) {
@@ -1509,7 +1545,7 @@ function auditPaycheck() {
     issues.push({
       severity: 'yellow',
       message: `PET recorded this period: ${leaveHours.paidEt}h`,
-      detail: `PET is the mandatory paid education shift that satisfies the yearly ET requirement, believed to be about ${CONFIG.petAnnualTargetHours}h a year (unconfirmed — worth checking with payroll). This page only sees one pay period, so it cannot tell you your annual running total.`
+      detail: `PET is the mandatory paid education shift that satisfies the yearly ET requirement. The department tracks ${CONFIG.petAnnualTargetSessions} PETs a year, each usually a 10- or 12-hour session (some split into 2-hour blocks). This page only sees one pay period, so it cannot tell you your annual running total.`
     });
   }
 
@@ -1776,6 +1812,22 @@ function compareScheduleToEptr() {
   return issues;
 }
 
+// Colour the summary strip's issue tile to match the issues panel below.
+function setSummaryIssues(redCount, yellowCount) {
+  const el = $('sumIssuesVal');
+  if (!el) return;
+  if (redCount === 0 && yellowCount === 0) {
+    el.textContent = 'None';
+    el.className = 'text-base font-semibold text-green-700 mt-0.5';
+  } else {
+    const parts = [];
+    if (redCount) parts.push(`${redCount} critical`);
+    if (yellowCount) parts.push(`${yellowCount} warning${yellowCount !== 1 ? 's' : ''}`);
+    el.textContent = parts.join(', ');
+    el.className = `text-base font-semibold mt-0.5 ${redCount ? 'text-red-700' : 'text-amber-700'}`;
+  }
+}
+
 function renderIssues(issues) {
   const section = $('issuesSection');
   const box = $('issuesBox');
@@ -1790,6 +1842,7 @@ function renderIssues(issues) {
     $('issuesTitle').textContent = 'No Issues Found';
     $('issuesTitle').className = 'text-lg font-bold text-green-800';
     $('issuesCount').className = 'hidden';
+    setSummaryIssues(0, 0);
     list.innerHTML = '<p class="text-green-700">All shifts, hours, and pay categories look correct.</p>';
     copyBtn.classList.add('hidden');
     return;
@@ -1797,6 +1850,7 @@ function renderIssues(issues) {
 
   const redCount = issues.filter(i => i.severity === 'red').length;
   const yellowCount = issues.filter(i => i.severity === 'yellow').length;
+  setSummaryIssues(redCount, yellowCount);
 
   section.classList.remove('hidden');
   if (redCount > 0) {
@@ -1935,7 +1989,8 @@ function updateScheduleLabel() {
       : 'Cap 45% of FAH per pay period';
     $('perDiemFahWrap').classList.remove('hidden');
   } else {
-    $('scheduleMinLabel').textContent = `Min ${cfg.minWsPerPP} W's/pay period`;
+    $('scheduleMinLabel').innerHTML =
+      `Min <strong>${cfg.minWsPerPP}</strong> W's/PP &middot; target <strong>${cfg.targetWsPerPP}</strong> W's/PP`;
     $('perDiemFahWrap').classList.add('hidden');
   }
 }
@@ -2294,8 +2349,8 @@ function checkAveragingCyclesFromIcs() {
 
     // Total line
     cardHtml += `
-      <div class="flex justify-between text-xs text-gray-600 mb-2 px-1">
-        <span>Total: ${cycleTotalWs.toFixed(1)} W's / ${targetTotalWs} target</span>
+      <div class="flex flex-wrap justify-between gap-x-3 text-xs text-gray-600 mb-2 px-1">
+        <span class="whitespace-nowrap">Total: ${cycleTotalWs.toFixed(1)} W's / ${targetTotalWs} target</span>
         <span>${(targetTotalWs - cycleTotalWs) > 0 ? (targetTotalWs - cycleTotalWs).toFixed(1) + ' W\'s remaining' : 'Target met!'}</span>
       </div>
     `;
@@ -2331,12 +2386,12 @@ function checkAveragingCyclesFromIcs() {
       const currentTag = pp.isCurrent ? ' <span class="text-xs bg-blue-200 text-blue-800 px-1 rounded">NOW</span>' : '';
 
       cardHtml += `
-        <div class="flex items-center justify-between px-3 py-1.5 rounded ${rowBg} ${pp.isCurrent ? 'ring-2 ring-blue-300' : ''}">
-          <span class="text-xs ${rowText}">
+        <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-1.5 rounded ${rowBg} ${pp.isCurrent ? 'ring-2 ring-blue-300' : ''}">
+          <span class="text-xs whitespace-nowrap ${rowText}">
             PP${i+1}: ${fmtDShort(pp.start)}–${fmtDShort(pp.end)}${currentTag}
           </span>
-          <div class="flex items-center gap-3">
-            <span class="text-xs font-mono font-medium ${rowText}">${pp.ws.toFixed(1)} W's (${pp.shiftCount} shifts)</span>
+          <div class="flex items-center gap-3 flex-wrap">
+            <span class="text-xs font-mono font-medium whitespace-nowrap ${rowText}">${pp.ws.toFixed(1)} W's (${pp.shiftCount} shifts)</span>
             ${statusChip}
           </div>
         </div>
