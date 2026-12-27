@@ -416,7 +416,9 @@ const CONFIG = {
   trcMap: {
     'WD': 'day', 'WEV': 'evening', 'WKN': 'weekend', 'WO': 'overnight',
     'ET': 'education', 'PET': 'paidEt', 'EL': 'edLeave', 'IW': 'indirect',
-    'H': 'holiday', 'VAC': 'vacation', 'SL': 'sick'
+    // Vacation posts as V ("1.75V"), not VAC. VAC is kept as an alias in case
+    // another report spells it that way.
+    'H': 'holiday', 'V': 'vacation', 'VAC': 'vacation', 'SL': 'sick'
   },
   // Pay categories in display order
   shiftCategories: ['day', 'evening', 'weekend', 'overnight'],
@@ -534,6 +536,20 @@ function parseTrc(raw) {
 const PPE_ANCHOR = new Date(2026, 11, 20); // 20 Dec 2026, local midnight
 const MS_PER_DAY = 86400000;
 
+// The pay-period end date the ePTR declares, e.g. "2026-12-20" or "12/20/26".
+// Returns a local-midnight Date, or null when the cell is missing or unparseable.
+function parsePpeCell(raw) {
+  const t = (raw || '').trim();
+  let m = t.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+  m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (m) {
+    const yr = +m[3] < 100 ? 2000 + +m[3] : +m[3];
+    return new Date(yr, +m[1] - 1, +m[2]);
+  }
+  return null;
+}
+
 // The 14-day period containing `date`, as { start, end } at local midnight.
 function payPeriodFor(date) {
   const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -551,6 +567,18 @@ function payPeriodFor(date) {
 // no ED shift at all. Counting them inflates the expected-shift count and raises
 // false "missing from ePTR" alerts, so they are excluded and reported separately.
 const DOD_PATTERN = /\bDOD\b/i;
+
+// Education leave reaches the ePTR as ELA (morning) / ELP (afternoon), e.g.
+// "FN-ELA HCE 0800-1200 (29)". Indirect work arrives as "IW - Other".
+const EL_PATTERN = /\bEL[AP]?\b/i;
+const IW_PATTERN = /\bIW\b/i;
+// Vacation and sick leave. The TRC (VAC, SL) is the primary signal; these catch
+// the shift-ID spellings, including the bare "V" the vacation grid uses.
+const VAC_PATTERN = /\b(?:V|VAC|VACATION)\b/i;
+const SICK_PATTERN = /\b(?:SL|SICK)\b/i;
+
+// Keys of every non-clinical pay category, for classifying a row by its TRC.
+const LEAVE_CATEGORY_KEYS = CONFIG.leaveCategories.map(l => l.key);
 
 function getCategoryLabel(cat) {
   return { day: 'Work Day', evening: 'Work Eve', weekend: 'Work Wknd', overnight: 'Work ON' }[cat] || cat;
@@ -676,7 +704,11 @@ async function processFile(file) {
       end: headers.findIndex(h => h === 'end'),
       session: headers.findIndex(h => h === 'session'),
       hrs: headers.findIndex(h => h === 'hrs'),
-      trc: headers.findIndex(h => h === 'trc')
+      trc: headers.findIndex(h => h === 'trc'),
+      // The ePTR states its own pay period. Reading it beats guessing from the
+      // worked dates -- see declaredPpe below.
+      payEndDt: headers.findIndex(h => h === 'pay end dt'),
+      procPpe: headers.findIndex(h => h.includes('proc ppe'))
     };
 
     const parsed = [];
@@ -692,6 +724,8 @@ async function processFile(file) {
       const session = col.session >= 0 ? cells[col.session] : '';
       const hrs = col.hrs >= 0 ? parseFloat(cells[col.hrs]) : 0;
       const trc = col.trc >= 0 ? cells[col.trc] : '';
+      const ppeCell = col.payEndDt >= 0 ? cells[col.payEndDt]
+                    : col.procPpe >= 0 ? cells[col.procPpe] : '';
 
       if (!dateStr || isNaN(hrs) || hrs <= 0) continue;
 
@@ -708,7 +742,8 @@ async function processFile(file) {
         hours: hrs,
         trcRaw: trc,
         trcCode: trcCode,
-        payCategory: payCat
+        payCategory: payCat,
+        declaredPpe: ppeCell
       });
     }
 
@@ -909,10 +944,25 @@ function loadParsedShifts(parsed) {
     // and the gap is exactly where a shift the clerk never entered would hide:
     // a window built from worked dates alone can never flag a missing shift at
     // the edge of the period, because it does not reach that far.
+    //
+    // Prefer the pay period the ePTR states in its own "Pay End Dt" column.
+    // Inferring it from the worked dates goes wrong on any report that opens
+    // with an F row, which is the tail of a shift that STARTED in the previous
+    // period: the PPE 12/20/2026 report begins "Sun 12/06/26F", so inference
+    // pulled the window back to 11/23 and every QGenda shift in the fortnight
+    // the report does not cover was then reported missing from the ePTR. Three
+    // real, correctly-paid shifts were flagged that way.
     const firstWorked = new Date(Math.min(...allDates));
     const lastWorked = new Date(Math.max(...allDates));
-    payPeriodStart = payPeriodFor(firstWorked).start;
-    payPeriodEnd = payPeriodFor(lastWorked).end;
+    const declared = parsePpeCell(parsed.find(e => e.declaredPpe)?.declaredPpe);
+    if (declared) {
+      payPeriodEnd = declared;
+      payPeriodStart = new Date(declared);
+      payPeriodStart.setDate(payPeriodStart.getDate() - 13);
+    } else {
+      payPeriodStart = payPeriodFor(firstWorked).start;
+      payPeriodEnd = payPeriodFor(lastWorked).end;
+    }
     const fmtD = d => `${d.getMonth()+1}/${d.getDate()}`;
     $('ppRange').textContent = `${fmtD(payPeriodStart)} – ${fmtD(payPeriodEnd)}`;
     $('ppRange').className = 'px-3 py-2 text-lg font-medium text-gray-900';
@@ -956,11 +1006,20 @@ function groupIntoShifts(entries) {
     }
 
     // Detect location from shift ID
+    // Site comes from the LEADING token. A substring scan read
+    // "OMC 2000-0800 EMG FON" as Fontana, because "EMG FON" is the department
+    // suffix on Ontario shifts too, so Ontario shifts were matched against the
+    // Fontana shift list. The prefix is the site; the suffix is the department.
     let location = 'unknown';
     const sid = (g.shiftId || '').toUpperCase();
-    if (sid.includes('FON') || sid.includes('FMC')) location = 'fmc';
+    const sidHead = sid.trim().split(/[\s-]+/)[0] || '';
+    if (/^(FON|FMC|FN)$/.test(sidHead)) location = 'fmc';
+    else if (/^OMC$/.test(sidHead)) location = 'omc';
+    else if (/^(GCN|VMC)$/.test(sidHead)) location = 'gcn';
+    // Fall back to a scan for IDs that do not start with a site token.
     else if (sid.includes('OMC')) location = 'omc';
     else if (sid.includes('GCN') || sid.includes('VMC')) location = 'gcn';
+    else if (sid.includes('FON') || sid.includes('FMC')) location = 'fmc';
 
     // Detect special types
     const isEducation = /ET\s*[-–]?\s*Education/i.test(g.type) || /ET\s*[-–]?\s*Education/i.test(g.shiftId);
@@ -969,6 +1028,27 @@ function groupIntoShifts(entries) {
     // DOD is a scheduling role, not an ED commitment shift. It is not expected on
     // the ePTR, but if it ever turns up it must not be counted as a clinical shift.
     const isDod = DOD_PATTERN.test(g.shiftId || '') || DOD_PATTERN.test(g.type || '');
+
+    // Education leave (EL) and indirect work (IW) are paid time, not clinical
+    // shifts. They reach the ePTR as rows like "FN-ELA HCE 0800-1200 (29)" --
+    // Health Connect education leave, AM -- and "IW - Other", two hours of
+    // indirect work. Treating them as shifts matched them against the shift
+    // database, which produced a false "unrecognized shift" warning and then a
+    // second false "not on QGenda schedule" warning for the same row, because
+    // QGenda never carries EL or IW in the first place.
+    //
+    // The TRC is the primary signal: it has already said what kind of time this
+    // is. The shift-ID patterns are a fallback for a row the clerk coded oddly.
+    const allEntriesAre = cat => g.entries.length > 0 && g.entries.every(e => e.payCategory === cat);
+    const isEdLeave = allEntriesAre('edLeave') || EL_PATTERN.test(g.shiftId || '') || EL_PATTERN.test(g.type || '');
+    const isIndirect = allEntriesAre('indirect') || IW_PATTERN.test(g.shiftId || '') || IW_PATTERN.test(g.type || '');
+    const isVacation = allEntriesAre('vacation') || VAC_PATTERN.test(g.shiftId || '') || VAC_PATTERN.test(g.type || '');
+    const isSick = allEntriesAre('sick') || SICK_PATTERN.test(g.shiftId || '') || SICK_PATTERN.test(g.type || '');
+    // Any group whose every row carries a leave TRC is non-clinical, whatever
+    // its shift ID looks like -- this catches codes we have not met yet.
+    const isLeaveCoded = g.entries.length > 0 &&
+      g.entries.every(e => LEAVE_CATEGORY_KEYS.includes(e.payCategory));
+    const isNonClinical = isEducation || isHoliday || isGCN || isDod || isEdLeave || isIndirect || isVacation || isSick || isLeaveCoded;
 
     // Check if this is a partial shift (starts at pay period boundary)
     // F-flagged entries with start >= 24 on the first date of the period suggest continuation
@@ -988,7 +1068,7 @@ function groupIntoShifts(entries) {
     // Identify the shift using hours as ground truth
     // For partial shifts, try matching with the actual start time from the shift ID
     let matchedShift = null;
-    if (!isEducation && !isHoliday && !isGCN && !isDod && minStart !== Infinity) {
+    if (!isNonClinical && minStart !== Infinity) {
       if (isPartial) {
         // Partial shift: hours are truncated, so try to match using start time from shift ID instead
         // Parse shift ID like "FON 2000-0800" to get actual shift start (20) and end (08/32)
@@ -1012,7 +1092,7 @@ function groupIntoShifts(entries) {
       minStart: minStart !== Infinity ? minStart : null,
       maxEnd: maxEnd || null,
       location,
-      isEducation, isHoliday, isGCN, isDod,
+      isEducation, isHoliday, isGCN, isDod, isEdLeave, isIndirect, isVacation, isSick, isNonClinical,
       isPartial,
       breakdown,
       matchedShift,
@@ -1130,6 +1210,21 @@ function renderShiftsWorked() {
     } else if (g.isGCN) {
       shiftName = 'GCN (Virtual)';
       shiftClass = 'text-teal-700';
+    } else if (g.isEdLeave) {
+      shiftName = 'Ed Leave (EL)';
+      shiftClass = 'text-indigo-700';
+    } else if (g.isIndirect) {
+      shiftName = 'Indirect Work (IW)';
+      shiftClass = 'text-amber-700';
+    } else if (g.isVacation) {
+      shiftName = 'Vacation';
+      shiftClass = 'text-green-700';
+    } else if (g.isSick) {
+      shiftName = 'Sick Leave';
+      shiftClass = 'text-orange-700';
+    } else if (g.isDod) {
+      shiftName = 'DOD (not a clinical shift)';
+      shiftClass = 'text-gray-500';
     } else if (g.matchedShift) {
       shiftName = g.matchedShift.name;
       if (g.isPartial) shiftName += ' *';
@@ -1155,7 +1250,7 @@ function renderShiftsWorked() {
 
     // Time display
     let timeDisplay = '';
-    if (g.minStart !== null && !g.isEducation && !g.isHoliday) {
+    if (g.minStart !== null && !g.isNonClinical) {
       const startH = g.minStart % 24;
       const endH = g.maxEnd % 24;
       const fmtT = h => { const hr = h % 12 || 12; const ap = h < 12 ? 'a' : 'p'; return hr + ap; };
@@ -1378,7 +1473,7 @@ function auditPaycheck() {
   const issues = []; // { severity: 'red'|'yellow', message, detail }
 
   // Count clinical shifts (not education, not holiday, not GCN)
-  const clinicalShifts = groupedShifts.filter(g => !g.isEducation && !g.isHoliday && !g.isGCN && !g.isDod);
+  const clinicalShifts = groupedShifts.filter(g => !g.isNonClinical);
   const totalWorkHours = Object.values(hours).reduce((s,h) => s + h, 0);
   const ruleLeaveHours = getRuleLeaveHours();
   const totalWorkWs = totalWorkHours / 4;
@@ -1617,7 +1712,7 @@ function compareScheduleToEptr() {
 
   // Build ePTR dates set (base dates of grouped clinical shifts)
   const eptrDates = new Set();
-  const clinicalShifts = groupedShifts.filter(g => !g.isEducation && !g.isHoliday && !g.isGCN && !g.isDod);
+  const clinicalShifts = groupedShifts.filter(g => !g.isNonClinical);
   for (const g of clinicalShifts) {
     const d = parseDateStr(g.baseDate);
     if (d) {
