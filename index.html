@@ -133,12 +133,13 @@
       <select id="scheduleTypeInput"
               class="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 text-lg bg-white"
               onchange="saveScheduleType(); runAuditIfReady()">
+        <option value="">&mdash; Select your FTE &mdash;</option>
         <option value="10/10">10/10</option>
         <option value="8/10">8/10</option>
         <option value="5/10">5/10</option>
         <option value="perDiem">Per Diem</option>
       </select>
-      <p class="text-xs text-gray-600 mt-1" id="scheduleMinLabel">Min 16 W's/PP &middot; target 20 W's/PP</p>
+      <p class="text-xs text-gray-600 mt-1" id="scheduleMinLabel">Choose your schedule type</p>
       <p class="text-[11px] text-gray-400 mt-0.5">Must match your FTE</p>
     </div>
     <div class="flex-1 min-w-[160px] hidden" id="perDiemFahWrap">
@@ -224,6 +225,7 @@
           <span id="icsCycleBadge" class="text-xs font-medium px-2 py-0.5 rounded-full"></span>
         </div>
         <div id="icsCycleCards" class="space-y-3"></div>
+        <p class="text-[11px] text-gray-400 mt-2">From your QGenda schedule. Paid leave is only known for the pay period your ePTR covers; other periods show scheduled clinical shifts alone.</p>
       </div>
     </div>
 
@@ -521,6 +523,11 @@ const SHIFTS = [
 let shifts = [];
 let groupedShifts = []; // grouped into actual shifts worked
 let hours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
+// GCN/VMC hours, by pay category. A subset of `hours`, never a replacement:
+// these are paid like any other hours, but the payroll reminder says
+// "VMC, EPRP shifts do not replace your ED Commitment!", so they are
+// subtracted out of the pay-period minimum and the averaging cycle.
+let gcnHours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
 let leaveHours = {};
 let summaryWs = null;
 let unknownTrcEntries = []; // ePTR rows whose TRC we do not recognise — never paid, always surfaced
@@ -621,11 +628,33 @@ function getCategoryColor(cat) {
   }[cat] || 'text-gray-700';
 }
 
-// PET is paid education time, so it is grouped with ET for the W-count rule.
-// If payroll treats it differently, drop 'paidEt' from this list.
-const RULE_LEAVE_KEYS = ['education', 'paidEt', 'vacation', 'sick', 'edLeave'];
-function getRuleLeaveHours() {
-  return RULE_LEAVE_KEYS.reduce((sum, k) => sum + (leaveHours[k] || 0), 0);
+// Which paid-leave codes count toward which rule. These differ, so they are two
+// lists rather than one. Kim's call, 27 Dec 2026:
+//   - vacation, ET, PET, sick and holiday count toward the pay-period minimum;
+//   - EL (education leave) does not count toward the minimum, but still counts
+//     toward the 8-week averaging cycle, as it always has;
+//   - IW (indirect work) counts toward neither -- "IW is not a shift, but it's
+//     extra pay". It is in neither list.
+// PET is paid education time, so it is grouped with ET in both.
+const MIN_LEAVE_KEYS   = ['education', 'paidEt', 'vacation', 'sick', 'holiday'];
+const CYCLE_LEAVE_KEYS = ['education', 'paidEt', 'vacation', 'sick', 'holiday', 'edLeave'];
+const sumLeave = keys => keys.reduce((sum, k) => sum + (leaveHours[k] || 0), 0);
+function getMinLeaveHours()   { return sumLeave(MIN_LEAVE_KEYS); }
+function getCycleLeaveHours() { return sumLeave(CYCLE_LEAVE_KEYS); }
+
+// Site from a shift ID. The leading token is the site; a trailing token is the
+// department ("OMC 2000-0800 EMG FON" is Ontario, not Fontana), so the head is
+// tried first and a plain substring scan only as a fallback.
+function siteFromShiftId(shiftId) {
+  const sid = (shiftId || '').toUpperCase();
+  const head = sid.trim().split(/[\s-]+/)[0] || '';
+  if (/^(FON|FMC|FN)$/.test(head)) return 'fmc';
+  if (/^OMC$/.test(head)) return 'omc';
+  if (/^(GCN|VMC)$/.test(head)) return 'gcn';
+  if (sid.includes('OMC')) return 'omc';
+  if (sid.includes('GCN') || sid.includes('VMC')) return 'gcn';
+  if (sid.includes('FON') || sid.includes('FMC')) return 'fmc';
+  return 'unknown';
 }
 
 // ===== TAB SWITCHING =====
@@ -950,6 +979,7 @@ function loadParsedShifts(parsed) {
 
   // Tally hours by pay category
   hours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
+  gcnHours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
   CONFIG.leaveCategories.forEach(l => leaveHours[l.key] = 0);
 
   unknownTrcEntries = [];
@@ -958,6 +988,8 @@ function loadParsedShifts(parsed) {
       leaveHours[s.payCategory] += s.hours;
     } else if (hours.hasOwnProperty(s.payCategory)) {
       hours[s.payCategory] += s.hours;
+      // Also tracked separately: paid here, but excluded from the commitment figures.
+      if (siteFromShiftId(s.shiftId) === 'gcn') gcnHours[s.payCategory] += s.hours;
     } else {
       // Unrecognised TRC: deliberately not added to any pay bucket. Reported by
       // auditPaycheck() so it is questioned rather than silently paid as day time.
@@ -1039,16 +1071,8 @@ function groupIntoShifts(entries) {
     // "OMC 2000-0800 EMG FON" as Fontana, because "EMG FON" is the department
     // suffix on Ontario shifts too, so Ontario shifts were matched against the
     // Fontana shift list. The prefix is the site; the suffix is the department.
-    let location = 'unknown';
     const sid = (g.shiftId || '').toUpperCase();
-    const sidHead = sid.trim().split(/[\s-]+/)[0] || '';
-    if (/^(FON|FMC|FN)$/.test(sidHead)) location = 'fmc';
-    else if (/^OMC$/.test(sidHead)) location = 'omc';
-    else if (/^(GCN|VMC)$/.test(sidHead)) location = 'gcn';
-    // Fall back to a scan for IDs that do not start with a site token.
-    else if (sid.includes('OMC')) location = 'omc';
-    else if (sid.includes('GCN') || sid.includes('VMC')) location = 'gcn';
-    else if (sid.includes('FON') || sid.includes('FMC')) location = 'fmc';
+    const location = siteFromShiftId(g.shiftId);
 
     // Detect special types
     const isEducation = /ET\s*[-–]?\s*Education/i.test(g.type) || /ET\s*[-–]?\s*Education/i.test(g.shiftId);
@@ -1079,13 +1103,37 @@ function groupIntoShifts(entries) {
       g.entries.every(e => LEAVE_CATEGORY_KEYS.includes(e.payCategory));
     const isNonClinical = isEducation || isHoliday || isGCN || isDod || isEdLeave || isIndirect || isVacation || isSick || isLeaveCoded;
 
-    // Check if this is a partial shift (starts at pay period boundary)
-    // F-flagged entries with start >= 24 on the first date of the period suggest continuation
+    // A shift can be cut by either end of the pay period.
+    //
+    // Tail: every entry is F-flagged, so the shift STARTED in the previous
+    // period and only its remainder is on this report.
     const hasF = g.entries.some(e => e.date.endsWith('F'));
     const allEntries = g.entries;
-    // If all entries are F-flagged, this shift started in the previous pay period
     const allF = allEntries.every(e => e.date.endsWith('F'));
-    const isPartial = allF && hasF;
+    const isPartialTail = allF && hasF;
+
+    // Head: the shift starts on the LAST day of the period and runs past
+    // midnight, so its remainder lands on the next report. These entries are not
+    // F-flagged, so the tail test above misses them -- "FON FLEX 1800-0600" on
+    // the final day contributed 6h of 12, failed to match the 12-hour shift, and
+    // raised both an "Unrecognized shift" and a "not on QGenda schedule" warning
+    // for one row that was perfectly correct.
+    let isPartialHead = false;
+    if (!allF && payPeriodEnd) {
+      const gDate = parseDateStr(g.baseDate);
+      if (gDate && gDate.getTime() === payPeriodEnd.getTime()) {
+        const idTimes = sid.match(/(\d{2})(\d{2})-(\d{2})(\d{2})/);
+        if (idTimes) {
+          const idStart = parseInt(idTimes[1]);
+          let idEnd = parseInt(idTimes[3]);
+          if (idEnd <= idStart) idEnd += 24;
+          // Short of what the shift ID implies: the rest is on the next report.
+          if (totalHours > 0 && totalHours < idEnd - idStart) isPartialHead = true;
+        }
+      }
+    }
+
+    const isPartial = isPartialTail || isPartialHead;
 
     // Build pay category breakdown
     const breakdown = {};
@@ -1511,10 +1559,15 @@ function auditPaycheck() {
   // Count clinical shifts (not education, not holiday, not GCN)
   const clinicalShifts = groupedShifts.filter(g => !g.isNonClinical);
   const totalWorkHours = Object.values(hours).reduce((s,h) => s + h, 0);
-  const ruleLeaveHours = getRuleLeaveHours();
-  const totalWorkWs = totalWorkHours / 4;
-  const totalLeaveWs = ruleLeaveHours / 4;
-  const totalWsAll = totalWorkWs + totalLeaveWs;
+  // GCN is paid but does not replace the ED commitment, so it comes out of both
+  // commitment figures while staying in totalWorkHours (and in pay).
+  const gcnTotalHours = Object.values(gcnHours).reduce((s,h) => s + h, 0);
+  const edClinicalHours = totalWorkHours - gcnTotalHours;
+  const minWs   = (edClinicalHours + getMinLeaveHours()) / 4;     // pay-period minimum
+  const cycleWs = (edClinicalHours + getCycleLeaveHours()) / 4;   // 8-week averaging cycle
+  const edClinicalWs = edClinicalHours / 4;
+  const minLeaveWs = getMinLeaveHours() / 4;
+  const totalLeaveWs = getCycleLeaveHours() / 4;  // for the paid-leave ceiling
 
   // 1. Missing ET check: if worked ≥1 hour but no ET on ePTR
   if (totalWorkHours >= 1 && leaveHours.education === 0) {
@@ -1648,24 +1701,32 @@ function auditPaycheck() {
 
   // 8. Hour requirement checks
   const schedType = $('scheduleTypeInput').value;
-  if (schedType !== 'perDiem') {
-    const cfg = getScheduleConfig(schedType);
+  const hourCfg = getScheduleConfig(schedType);
+  if (schedType && schedType !== 'perDiem' && hourCfg) {
+    const cfg = hourCfg;
 
     // Check pay period minimum
-    if (totalWorkWs > 0 && totalWorkWs < cfg.minWsPerPP) {
+    if (minWs > 0 && minWs < cfg.minWsPerPP) {
+      const excluded = [];
+      if (gcnTotalHours > 0) excluded.push(`${(gcnTotalHours/4).toFixed(1)} GCN`);
+      if ((leaveHours.indirect || 0) > 0) excluded.push(`${((leaveHours.indirect||0)/4).toFixed(1)} IW`);
+      if ((leaveHours.edLeave || 0) > 0) excluded.push(`${((leaveHours.edLeave||0)/4).toFixed(1)} EL`);
       issues.push({
         severity: 'red',
         message: `Below pay period minimum (${schedType})`,
-        detail: `You have ${totalWorkWs.toFixed(1)} worked W's this pay period but ${schedType} requires a minimum of ${cfg.minWsPerPP} worked W's. You need ${(cfg.minWsPerPP - totalWorkWs).toFixed(1)} more W's.`
+        detail: `This pay period counts ${minWs.toFixed(1)} W's toward the minimum `
+          + `(${edClinicalWs.toFixed(1)} clinical + ${minLeaveWs.toFixed(1)} paid leave), `
+          + `but ${schedType} requires ${cfg.minWsPerPP}. You need ${(cfg.minWsPerPP - minWs).toFixed(1)} more W's.`
+          + (excluded.length ? ` Not counted toward the minimum: ${excluded.join(', ')} W's.` : '')
       });
     }
 
     // Check averaging cycle pace
-    if (totalWsAll > 0 && totalWsAll < cfg.targetWsPerPP) {
+    if (cycleWs > 0 && cycleWs < cfg.targetWsPerPP) {
       issues.push({
         severity: 'yellow',
         message: `Below averaging cycle target`,
-        detail: `This pay period has ${totalWsAll.toFixed(1)} total W's (worked + paid leave), which is below the ${cfg.targetWsPerPP} W's/PP averaging target. Make sure other pay periods in this cycle compensate.`
+        detail: `This pay period counts ${cycleWs.toFixed(1)} W's toward the averaging cycle (clinical + paid leave, excluding GCN and IW), which is below the ${cfg.targetWsPerPP} W's/PP target. Make sure other pay periods in this cycle compensate.`
       });
     }
 
@@ -1982,6 +2043,13 @@ function loadScheduleType() {
 function updateScheduleLabel() {
   const type = $('scheduleTypeInput').value;
   const cfg = getScheduleConfig(type);
+  if (!type || !cfg) {
+    // Nothing chosen yet. Guessing here is what put a 10/10 minimum on an 8/10
+    // physician, so the page says nothing rather than assume.
+    $('scheduleMinLabel').textContent = 'Choose your schedule type';
+    $('perDiemFahWrap').classList.add('hidden');
+    return;
+  }
   if (type === 'perDiem') {
     const fah = parseFloat($('fahInput').value) || 0;
     $('scheduleMinLabel').textContent = fah > 0
@@ -2048,16 +2116,36 @@ function checkHourRequirements() {
   const schedType = $('scheduleTypeInput').value;
   const cfg = getScheduleConfig(schedType);
 
+  // No schedule type chosen: show nothing rather than a figure measured against
+  // an assumed FTE.
+  if (!schedType || !cfg) {
+    $('hourReqSection').classList.add('hidden');
+    return;
+  }
+
   // If per diem, hide the section
   if (schedType === 'perDiem') {
     $('hourReqSection').classList.add('hidden');
     return;
   }
 
-  // Calculate total W's for current pay period
-  const totalWorkWsCurrent = Object.values(hours).reduce((s, h) => s + h, 0) / 4;
-  const totalLeaveWsCurrent = getRuleLeaveHours() / 4;
-  const totalWsCurrent = totalWorkWsCurrent + totalLeaveWsCurrent;
+  // Calculate the two commitment figures for the current pay period. GCN is paid
+  // but does not replace the ED commitment, so it is out of both.
+  const allWorkHoursCurrent = Object.values(hours).reduce((s, h) => s + h, 0);
+  const gcnHoursCurrent = Object.values(gcnHours).reduce((s, h) => s + h, 0);
+  const edClinicalWsCurrent = (allWorkHoursCurrent - gcnHoursCurrent) / 4;
+  const minLeaveWsCurrent = getMinLeaveHours() / 4;
+  const cycleLeaveWsCurrent = getCycleLeaveHours() / 4;
+  const totalWorkWsCurrent = edClinicalWsCurrent + minLeaveWsCurrent;   // vs the minimum
+  const totalWsCurrent = edClinicalWsCurrent + cycleLeaveWsCurrent;     // vs the cycle
+
+  // Spell out what went into each figure, and what was deliberately left out.
+  const excludedBits = [];
+  if (gcnHoursCurrent > 0) excludedBits.push(`${(gcnHoursCurrent/4).toFixed(1)} GCN`);
+  if ((leaveHours.indirect || 0) > 0) excludedBits.push(`${((leaveHours.indirect||0)/4).toFixed(1)} IW`);
+  if ((leaveHours.edLeave || 0) > 0) excludedBits.push(`${((leaveHours.edLeave||0)/4).toFixed(1)} EL`);
+  const workingsMin = `${edClinicalWsCurrent.toFixed(1)} clinical + ${minLeaveWsCurrent.toFixed(1)} paid leave`
+    + (excludedBits.length ? ` &middot; not counted: ${excludedBits.join(', ')} W's` : '');
 
   // Show section
   $('hourReqSection').classList.remove('hidden');
@@ -2070,9 +2158,10 @@ function checkHourRequirements() {
   $('ppMinBar').className = `h-3 rounded-full transition-all duration-500 ${ppMinMet ? 'bg-green-500' : 'bg-red-500'}`;
   $('ppMinStatus').textContent = `${totalWorkWsCurrent.toFixed(1)} / ${cfg.minWsPerPP} W's`;
   $('ppMinStatus').className = `text-sm font-semibold ${ppMinMet ? 'text-green-700' : 'text-red-700'}`;
-  $('ppMinDetail').textContent = ppMinMet
+  $('ppMinDetail').innerHTML = (ppMinMet
     ? `✓ Pay period minimum met (${(totalWorkWsCurrent - cfg.minWsPerPP).toFixed(1)} W's above minimum)`
-    : `✗ ${(cfg.minWsPerPP - totalWorkWsCurrent).toFixed(1)} more W's needed to meet pay period minimum`;
+    : `✗ ${(cfg.minWsPerPP - totalWorkWsCurrent).toFixed(1)} more W's needed to meet pay period minimum`)
+    + `<br><span class="text-gray-400">${workingsMin}</span>`;
 
   // === Averaging Cycle Check ===
   if (payPeriodStart) {
@@ -2155,6 +2244,7 @@ function checkHourRequirements() {
 
 function renderFutureCycles(currentCycle) {
   const cfg = getScheduleConfig($('scheduleTypeInput').value);
+  if (!cfg) return;
   const cycles = getAveragingCycles();
   const fmtD = d => `${d.getMonth()+1}/${d.getDate()}/${String(d.getFullYear()).slice(2)}`;
   const futureList = $('futureCyclesList');
@@ -2192,6 +2282,7 @@ function checkAveragingCyclesFromIcs() {
   }
 
   const cfg = getScheduleConfig(schedType);
+  if (!cfg) { $('icsCycleSection').classList.add('hidden'); return; }
   const nonClinicalPatterns = /\b(education|ed leave|vacation|sick|pto|admin|meeting|conference|cme|off|block|holiday)\b/i;
 
   // Get clinical shifts from ICS
@@ -2269,7 +2360,19 @@ function checkAveragingCyclesFromIcs() {
       }
 
       const ppWs = ppHours / 4;
-      cycleTotalWs += ppWs;
+
+      // The QGenda feed shows scheduled clinical shifts; it cannot see paid
+      // leave, which now counts toward the minimum. For the one pay period the
+      // loaded ePTR covers we do know the leave, so fold it in -- otherwise this
+      // panel contradicts the Hour Requirements panel below on the same period.
+      let leaveMinWs = 0, leaveCycleWs = 0;
+      if (payPeriodEnd && pp.end.getTime() === payPeriodEnd.getTime()) {
+        leaveMinWs = getMinLeaveHours() / 4;
+        leaveCycleWs = getCycleLeaveHours() / 4;
+      }
+      const ppMinWs = ppWs + leaveMinWs;
+      const ppCycleWs = ppWs + leaveCycleWs;
+      cycleTotalWs += ppCycleWs;
 
       const isPast = pp.end < today;
       const isCurrent = today >= pp.start && today <= pp.end;
@@ -2281,14 +2384,16 @@ function checkAveragingCyclesFromIcs() {
         start: pp.start,
         end: pp.end,
         hours: ppHours,
-        ws: ppWs,
+        ws: ppMinWs,          // what this period counts toward the minimum
+        clinicalWs: ppWs,     // scheduled clinical shifts alone
+        leaveWs: leaveMinWs,
         shiftCount: ppShiftCount,
         shiftNames: ppShiftNames,
         isPast,
         isCurrent,
         hasCoverage,
-        meetsMin: ppWs >= cfg.minWsPerPP,
-        meetsAvgTarget: ppWs >= cfg.targetWsPerPP
+        meetsMin: ppMinWs >= cfg.minWsPerPP,
+        meetsAvgTarget: ppCycleWs >= cfg.targetWsPerPP
       });
     }
 
@@ -2391,7 +2496,7 @@ function checkAveragingCyclesFromIcs() {
             PP${i+1}: ${fmtDShort(pp.start)}–${fmtDShort(pp.end)}${currentTag}
           </span>
           <div class="flex items-center gap-3 flex-wrap">
-            <span class="text-xs font-mono font-medium whitespace-nowrap ${rowText}">${pp.ws.toFixed(1)} W's (${pp.shiftCount} shifts)</span>
+            <span class="text-xs font-mono font-medium whitespace-nowrap ${rowText}">${pp.ws.toFixed(1)} W's (${pp.shiftCount} shifts${pp.leaveWs > 0 ? ` + ${pp.leaveWs.toFixed(1)} leave` : ''})</span>
             ${statusChip}
           </div>
         </div>
