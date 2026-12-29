@@ -263,7 +263,7 @@
       </table>
     </div>
     <div id="shiftsWorkedFootnote" class="hidden px-4 py-2 text-xs text-gray-400 border-t">
-      * Partial shift — started in previous pay period; only hours in this period shown
+      * Partial shift — split across two pay periods; only the hours in this period are shown
     </div>
   </div>
 
@@ -485,8 +485,8 @@ const SHIFTS = [
   { name: 'OMC - (2) 8p-8a',    loc: 'omc', start: 20, end: 32, hours: 12 },
   { name: 'OMC - 9p-7a',        loc: 'omc', start: 21, end: 31, hours: 10 },
   { name: 'OMC - 10p-8a',       loc: 'omc', start: 22, end: 32, hours: 10 },
-  { name: 'OMC - PITT 7a-7p',   loc: 'omc', start: 7,  end: 19, hours: 12 },
-  { name: 'OMC - PITT 7p-7a',   loc: 'omc', start: 19, end: 31, hours: 12 },
+  { name: 'OMC - PIT 7a-7p',   loc: 'omc', start: 7,  end: 19, hours: 12 },
+  { name: 'OMC - PIT 7p-7a',   loc: 'omc', start: 19, end: 31, hours: 12 },
   { name: 'OMC FLEX 9a-9p',     loc: 'omc', start: 9,  end: 21, hours: 12 },
   { name: 'OMC - FLEX 2p-2a',   loc: 'omc', start: 14, end: 26, hours: 12 },
   { name: 'OMC - FLEX 3p-3a',   loc: 'omc', start: 15, end: 27, hours: 12 },
@@ -509,9 +509,9 @@ const SHIFTS = [
   { name: 'FMC - Blue 10p-8a',     loc: 'fmc', start: 22, end: 32, hours: 10 },
   { name: 'FMC - PEDS 3p-1a',      loc: 'fmc', start: 15, end: 25, hours: 10 },
   { name: 'FMC - Peds 2 11a-11p',  loc: 'fmc', start: 11, end: 23, hours: 12 },
-  { name: 'FMC - PITT 7a-7p',      loc: 'fmc', start: 7,  end: 19, hours: 12 },
-  { name: 'FMC - PITT 10a-10p',    loc: 'fmc', start: 10, end: 22, hours: 12 },
-  { name: 'FMC - PITT 7p-7a',      loc: 'fmc', start: 19, end: 31, hours: 12 },
+  { name: 'FMC - PIT 7a-7p',      loc: 'fmc', start: 7,  end: 19, hours: 12 },
+  { name: 'FMC - PIT 10a-10p',    loc: 'fmc', start: 10, end: 22, hours: 12 },
+  { name: 'FMC - PIT 7p-7a',      loc: 'fmc', start: 19, end: 31, hours: 12 },
   { name: 'FMC - FLEX 5a-5p',      loc: 'fmc', start: 5,  end: 17, hours: 12 },
   { name: 'FMC - FLEX 8a-8p',      loc: 'fmc', start: 8,  end: 20, hours: 12 },
   { name: 'FMC - FLEX 12p-12a',    loc: 'fmc', start: 12, end: 24, hours: 12 },
@@ -1212,7 +1212,43 @@ function identifyShift(location, startTime, totalHours, shiftIdStr) {
   if (candidates.length === 0) return null;
   if (candidates.length === 1) return candidates[0];
 
-  // Step 2: Narrow by start time — EXACT match first
+  // Step 2: Narrow by shift TYPE from the shift ID (PIT, FLEX, PEDS).
+  //
+  // This runs BEFORE the start-time narrowing below, which returns as soon as it
+  // leaves one candidate. With the order reversed, a PIT shift whose start time
+  // matched exactly one ordinary shift never reached this test and was silently
+  // relabelled as that shift -- and all five PIT shifts share their time and
+  // hours with an ordinary shift, so every one of them was affected.
+  //
+  // "PIT" is matched rather than "PITT" so either spelling works, both on the
+  // shift ID and in the shift names here; 'PITT'.includes('PIT') is true.
+  const sidUpper = shiftIdStr.toUpperCase();
+  const isPit  = n => n.includes('PIT');
+  const isFlex = n => n.includes('FLEX');
+  const isPeds = n => n.includes('PEDS') || n.includes('PED');
+
+  if (isPit(sidUpper)) {
+    const m = candidates.filter(s => isPit(s.name.toUpperCase()));
+    if (m.length > 0) candidates = m;
+  } else if (isFlex(sidUpper)) {
+    const m = candidates.filter(s => isFlex(s.name.toUpperCase()));
+    if (m.length > 0) candidates = m;
+  } else if (isPeds(sidUpper)) {
+    const m = candidates.filter(s => isPeds(s.name.toUpperCase()));
+    if (m.length > 0) candidates = m;
+  } else {
+    // No type keyword on the shift ID, so this is an ordinary shift: keep the
+    // specialised variants out of the running.
+    const nonSpecial = candidates.filter(s => {
+      const n = s.name.toUpperCase();
+      return !isPit(n) && !isFlex(n) && !isPeds(n);
+    });
+    if (nonSpecial.length > 0) candidates = nonSpecial;
+  }
+
+  if (candidates.length === 1) return candidates[0];
+
+  // Step 3: Narrow by start time — EXACT match first
   const exactStart = candidates.filter(s => s.start === startTime);
   if (exactStart.length >= 1) {
     candidates = exactStart;
@@ -1223,27 +1259,6 @@ function identifyShift(location, startTime, totalHours, shiftIdStr) {
   }
 
   if (candidates.length === 1) return candidates[0];
-
-  // Step 3: Use shift ID hints (PITT, FLEX, PEDS, Red/Blue, 1/2)
-  const sidUpper = shiftIdStr.toUpperCase();
-
-  if (sidUpper.includes('PITT')) {
-    const m = candidates.filter(s => s.name.toUpperCase().includes('PITT'));
-    if (m.length > 0) candidates = m;
-  } else if (sidUpper.includes('FLEX')) {
-    const m = candidates.filter(s => s.name.toUpperCase().includes('FLEX'));
-    if (m.length > 0) candidates = m;
-  } else if (sidUpper.includes('PEDS') || sidUpper.includes('PED')) {
-    const m = candidates.filter(s => s.name.toUpperCase().includes('PEDS') || s.name.toUpperCase().includes('PED'));
-    if (m.length > 0) candidates = m;
-  } else {
-    // No special keyword — exclude PITT/FLEX/PEDS variants
-    const nonSpecial = candidates.filter(s => {
-      const n = s.name.toUpperCase();
-      return !n.includes('PITT') && !n.includes('FLEX') && !n.includes('PEDS');
-    });
-    if (nonSpecial.length > 0) candidates = nonSpecial;
-  }
 
   // Step 4: Try to distinguish Red(1) vs Blue(2) from shift ID number
   if (candidates.length > 1) {
