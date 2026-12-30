@@ -265,6 +265,7 @@
     <div id="shiftsWorkedFootnote" class="hidden px-4 py-2 text-xs text-gray-400 border-t">
       * Partial shift — split across two pay periods; only the hours in this period are shown
     </div>
+    <div id="shiftsCancelledNote" class="hidden px-4 py-2 text-xs text-gray-600 border-t"></div>
   </div>
 
   <!-- Paycheck Issues (Audit) -->
@@ -531,6 +532,12 @@ let gcnHours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
 let leaveHours = {};
 let summaryWs = null;
 let unknownTrcEntries = []; // ePTR rows whose TRC we do not recognise — never paid, always surfaced
+let cancelledEntries = []; // rows the ePTR marks CXL — never paid, never counted as worked, always disclosed
+// Hours worked in this period but paid on a different check, by pay category. A
+// subset of `hours` and `leaveHours`: pay leaves them out, because this check does
+// not carry them, while the commitment figures keep them in the period worked.
+let latePaidHours = {};
+let latePaidEntries = [];
 let excludedDodShifts = []; // QGenda DOD blocks left out of the schedule comparison
 let scheduledShifts = []; // from QGenda iCal
 let payPeriodStart = null; // detected from ePTR
@@ -539,6 +546,7 @@ CONFIG.leaveCategories.forEach(l => leaveHours[l.key] = 0);
 
 // ===== HELPERS =====
 const $ = id => document.getElementById(id);
+const fmtHour = h => (h % 12 || 12) + (h % 24 < 12 ? 'a' : 'p'); // 21 -> "9p", 31 -> "7a"
 const fmt = n => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 // ===== TRC PARSING =====
@@ -657,6 +665,16 @@ function siteFromShiftId(shiftId) {
   return 'unknown';
 }
 
+// Start and end hour stated by a shift ID ("FON 2200-0800" -> 22, 32), or null.
+function shiftIdTimes(shiftId) {
+  const m = (shiftId || '').match(/(\d{2})(\d{2})-(\d{2})(\d{2})/);
+  if (!m) return null;
+  const start = parseInt(m[1]);
+  let end = parseInt(m[3]);
+  if (end <= start) end += 24; // overnight
+  return { start, end };
+}
+
 // ===== TAB SWITCHING =====
 function switchTab(tab) {
   ['upload','manual'].forEach(t => $('tab-'+t).classList.toggle('hidden', t !== tab));
@@ -766,7 +784,8 @@ async function processFile(file) {
       // The ePTR states its own pay period. Reading it beats guessing from the
       // worked dates -- see declaredPpe below.
       payEndDt: headers.findIndex(h => h === 'pay end dt'),
-      procPpe: headers.findIndex(h => h.includes('proc ppe'))
+      procPpe: headers.findIndex(h => h.includes('proc ppe')),
+      status: headers.findIndex(h => h.includes('status'))
     };
 
     const parsed = [];
@@ -801,7 +820,9 @@ async function processFile(file) {
         trcRaw: trc,
         trcCode: trcCode,
         payCategory: payCat,
-        declaredPpe: ppeCell
+        declaredPpe: ppeCell,
+        procPpe: col.procPpe >= 0 ? cells[col.procPpe] : '',
+        status: col.status >= 0 ? (cells[col.status] || '').toUpperCase() : ''
       });
     }
 
@@ -816,7 +837,10 @@ async function processFile(file) {
       for (const sr of sRows) {
         const sc = Array.from(sr.querySelectorAll('td, th')).map(c => c.textContent.trim());
         if (trcCol >= 0 && totalCol >= 0 && sc[trcCol]) {
-          summaryWs[sc[trcCol].toUpperCase()] = parseFloat(sc[totalCol]) || 0;
+          // One code can have several lines, one per entity (Fontana WD and VMC WD),
+          // so add them up. Assigning kept only the last and raised a false mismatch.
+          const code = sc[trcCol].toUpperCase();
+          summaryWs[code] = (summaryWs[code] || 0) + (parseFloat(sc[totalCol]) || 0);
         }
       }
     }
@@ -826,8 +850,9 @@ async function processFile(file) {
       return;
     }
 
-    showStatus('success', `Found ${parsed.length} shift entries`);
     loadParsedShifts(parsed);
+    showStatus('success', `Found ${shifts.length} shift entries`
+      + (cancelledEntries.length ? ` (${cancelledEntries.length} cancelled, not counted)` : ''));
 
   } catch (err) {
     console.error(err);
@@ -974,13 +999,33 @@ function showIcalStatus(type, msg) {
 }
 
 // ===== LOAD PARSED SHIFTS =====
-function loadParsedShifts(parsed) {
+function loadParsedShifts(allRows) {
+  // A row marked CXL was entered and then withdrawn: a correction that did not go
+  // through, or a request that was replaced. Payroll does not pay it. Left in, a
+  // cancelled correction sits beside the real shift, doubles its hours and stops it
+  // being recognised.
+  cancelledEntries = allRows.filter(s => s.status === 'CXL');
+  const parsed = allRows.filter(s => s.status !== 'CXL');
   shifts = parsed;
 
   // Tally hours by pay category
   hours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
   gcnHours = { day: 0, evening: 0, weekend: 0, overnight: 0 };
   CONFIG.leaveCategories.forEach(l => leaveHours[l.key] = 0);
+
+  // "Proc PPE" is the period whose check pays the row. It normally equals the
+  // period worked; a row entered late is processed, and paid, on a later one.
+  latePaidHours = {};
+  latePaidEntries = [];
+  shifts.forEach(s => {
+    const worked = parsePpeCell(s.declaredPpe);
+    const paid = parsePpeCell(s.procPpe);
+    if (!worked || !paid || worked.getTime() === paid.getTime()) return;
+    if (s.payCategory === 'unknown') return; // never paid here; reported on its own
+    s.paidOnPpe = paid;
+    latePaidEntries.push(s);
+    latePaidHours[s.payCategory] = (latePaidHours[s.payCategory] || 0) + s.hours;
+  });
 
   unknownTrcEntries = [];
   shifts.forEach(s => {
@@ -1122,14 +1167,9 @@ function groupIntoShifts(entries) {
     if (!allF && payPeriodEnd) {
       const gDate = parseDateStr(g.baseDate);
       if (gDate && gDate.getTime() === payPeriodEnd.getTime()) {
-        const idTimes = sid.match(/(\d{2})(\d{2})-(\d{2})(\d{2})/);
-        if (idTimes) {
-          const idStart = parseInt(idTimes[1]);
-          let idEnd = parseInt(idTimes[3]);
-          if (idEnd <= idStart) idEnd += 24;
-          // Short of what the shift ID implies: the rest is on the next report.
-          if (totalHours > 0 && totalHours < idEnd - idStart) isPartialHead = true;
-        }
+        const id = shiftIdTimes(sid);
+        // Short of what the shift ID implies: the rest is on the next report.
+        if (id && totalHours > 0 && totalHours < id.end - id.start) isPartialHead = true;
       }
     }
 
@@ -1148,15 +1188,8 @@ function groupIntoShifts(entries) {
     if (!isNonClinical && minStart !== Infinity) {
       if (isPartial) {
         // Partial shift: hours are truncated, so try to match using start time from shift ID instead
-        // Parse shift ID like "FON 2000-0800" to get actual shift start (20) and end (08/32)
-        const idTimeMatch = sid.match(/(\d{2})(\d{2})-(\d{2})(\d{2})/);
-        if (idTimeMatch) {
-          const idStart = parseInt(idTimeMatch[1]);
-          let idEnd = parseInt(idTimeMatch[3]);
-          if (idEnd <= idStart) idEnd += 24; // overnight
-          const fullHours = idEnd - idStart;
-          matchedShift = identifyShift(location, idStart, fullHours, sid);
-        }
+        const id = shiftIdTimes(sid);
+        if (id) matchedShift = identifyShift(location, id.start, id.end - id.start, sid);
       } else {
         matchedShift = identifyShift(location, minStart, totalHours, sid);
       }
@@ -1212,53 +1245,36 @@ function identifyShift(location, startTime, totalHours, shiftIdStr) {
   if (candidates.length === 0) return null;
   if (candidates.length === 1) return candidates[0];
 
-  // Step 2: Narrow by shift TYPE from the shift ID (PIT, FLEX, PEDS).
+  // Step 2: if the shift ID names a TYPE (PIT, FLEX, PEDS), keep only that type.
   //
-  // This runs BEFORE the start-time narrowing below, which returns as soon as it
-  // leaves one candidate. With the order reversed, a PIT shift whose start time
-  // matched exactly one ordinary shift never reached this test and was silently
-  // relabelled as that shift -- and all five PIT shifts share their time and
-  // hours with an ordinary shift, so every one of them was affected.
-  //
-  // "PIT" is matched rather than "PITT" so either spelling works, both on the
-  // shift ID and in the shift names here; 'PITT'.includes('PIT') is true.
-  const sidUpper = shiftIdStr.toUpperCase();
-  const isPit  = n => n.includes('PIT');
-  const isFlex = n => n.includes('FLEX');
-  const isPeds = n => n.includes('PEDS') || n.includes('PED');
-
-  if (isPit(sidUpper)) {
-    const m = candidates.filter(s => isPit(s.name.toUpperCase()));
+  // This has to run before the start-time narrowing: all five PIT shifts share
+  // their time and hours with an ordinary shift, so start time alone cannot find
+  // them. "PIT" and "PITT" are both accepted.
+  const types = [/\bPITT?\b/, /FLEX/, /\bPEDS?\b/];
+  const typeOf = name => types.find(re => re.test(name.toUpperCase()));
+  const idType = typeOf(shiftIdStr);
+  if (idType) {
+    const m = candidates.filter(s => typeOf(s.name) === idType);
     if (m.length > 0) candidates = m;
-  } else if (isFlex(sidUpper)) {
-    const m = candidates.filter(s => isFlex(s.name.toUpperCase()));
-    if (m.length > 0) candidates = m;
-  } else if (isPeds(sidUpper)) {
-    const m = candidates.filter(s => isPeds(s.name.toUpperCase()));
-    if (m.length > 0) candidates = m;
-  } else {
-    // No type keyword on the shift ID, so this is an ordinary shift: keep the
-    // specialised variants out of the running.
-    const nonSpecial = candidates.filter(s => {
-      const n = s.name.toUpperCase();
-      return !isPit(n) && !isFlex(n) && !isPeds(n);
-    });
-    if (nonSpecial.length > 0) candidates = nonSpecial;
+    if (candidates.length === 1) return candidates[0];
   }
 
-  if (candidates.length === 1) return candidates[0];
-
-  // Step 3: Narrow by start time — EXACT match first
-  const exactStart = candidates.filter(s => s.start === startTime);
-  if (exactStart.length >= 1) {
-    candidates = exactStart;
-  } else {
-    // Fallback: ±1 hour tolerance (for rounding/boundary quirks)
-    const nearStart = candidates.filter(s => Math.abs(s.start - startTime) === 1);
-    if (nearStart.length >= 1) candidates = nearStart;
+  // Step 3: Narrow by start time — EXACT match first, then ±1 hour (for
+  // rounding/boundary quirks).
+  for (const offBy of [0, 1]) {
+    const m = candidates.filter(s => Math.abs(s.start - startTime) === offBy);
+    if (m.length > 0) { candidates = m; break; }
   }
-
   if (candidates.length === 1) return candidates[0];
+
+  // An ID with no type keyword prefers the ordinary shift, but only among shifts
+  // that fit the start time. Some times exist only as FLEX or PEDS ("FON 0800-2000"
+  // is FLEX 8a-8p); dropping those before looking at the time turned them into
+  // whichever ordinary shift had the same length.
+  if (!idType) {
+    const ordinary = candidates.filter(s => !typeOf(s.name));
+    if (ordinary.length > 0) candidates = ordinary;
+  }
 
   // Step 4: Try to distinguish Red(1) vs Blue(2) from shift ID number
   if (candidates.length > 1) {
@@ -1283,6 +1299,22 @@ function renderShiftsWorked() {
   $('shiftsWorkedCount').textContent = groupedShifts.length + ' shifts';
   const hasPartial = groupedShifts.some(g => g.isPartial);
   $('shiftsWorkedFootnote').classList.toggle('hidden', !hasPartial);
+
+  // Say what was left out, so a wrongly cancelled shift can still be noticed.
+  const cancelled = {};
+  for (const e of cancelledEntries) {
+    const day = e.date.replace(/F$/, '').trim();
+    const key = day + '||' + e.shiftId;
+    const c = cancelled[key] = cancelled[key] || { day, id: e.shiftId, hours: 0, start: Infinity, end: 0 };
+    c.hours += e.hours;
+    if (e.startVal !== undefined) c.start = Math.min(c.start, e.startVal);
+    if (e.endVal !== undefined) c.end = Math.max(c.end, e.endVal);
+  }
+  const cancelledList = Object.values(cancelled);
+  $('shiftsCancelledNote').classList.toggle('hidden', cancelledList.length === 0);
+  $('shiftsCancelledNote').textContent = cancelledList.length === 0 ? '' :
+    'Cancelled on the ePTR, not counted: ' + cancelledList.map(c =>
+      `${c.day} ${c.id}, ${c.hours}h` + (c.end ? ` (${fmtHour(c.start)}-${fmtHour(c.end)})` : '')).join('; ');
 
   for (const g of groupedShifts) {
     const tr = document.createElement('tr');
@@ -1343,10 +1375,7 @@ function renderShiftsWorked() {
     // Time display
     let timeDisplay = '';
     if (g.minStart !== null && !g.isNonClinical) {
-      const startH = g.minStart % 24;
-      const endH = g.maxEnd % 24;
-      const fmtT = h => { const hr = h % 12 || 12; const ap = h < 12 ? 'a' : 'p'; return hr + ap; };
-      timeDisplay = fmtT(startH) + '-' + fmtT(endH);
+      timeDisplay = fmtHour(g.minStart) + '-' + fmtHour(g.maxEnd);
     }
 
     tr.innerHTML = `
@@ -1427,10 +1456,19 @@ function processManual() {
   shifts = []; // no individual shifts in manual mode
   summaryWs = null;
   unknownTrcEntries = []; // manual entry has no TRC codes to misread
+  latePaidHours = {};     // ...and no processing period or status
+  latePaidEntries = [];
+  cancelledEntries = [];
   recalculate();
 }
 
 // ===== PAY CALCULATION =====
+// Kaiser rounds base rate to 3 decimal places
+function getBaseRate() {
+  const salary = parseFloat($('salaryInput').value) || 0;
+  return Math.round(((salary * 12) / CONFIG.hoursPerYear) * 1000) / 1000;
+}
+
 function recalculate() {
   const salary = parseFloat($('salaryInput').value) || 0;
   if (!salary) {
@@ -1439,8 +1477,7 @@ function recalculate() {
   }
   hideError();
 
-  // Kaiser rounds base rate to 3 decimal places
-  const baseRate = Math.round(((salary * 12) / CONFIG.hoursPerYear) * 1000) / 1000;
+  const baseRate = getBaseRate();
   const warnings = [];
 
   // Build results rows
@@ -1448,7 +1485,7 @@ function recalculate() {
 
   // Shift categories
   CONFIG.shiftCategories.forEach(cat => {
-    const h = hours[cat] || 0;
+    const h = (hours[cat] || 0) - (latePaidHours[cat] || 0);
     const mult = CONFIG.multipliers[cat];
     const rate = baseRate * mult;
     const pay = Math.round(h * rate * 100) / 100;
@@ -1457,7 +1494,7 @@ function recalculate() {
 
   // Leave categories (always show education, holiday; others only if > 0)
   CONFIG.leaveCategories.forEach(lt => {
-    const h = leaveHours[lt.key] || 0;
+    const h = (leaveHours[lt.key] || 0) - (latePaidHours[lt.key] || 0);
     if (h > 0 || lt.key === 'education' || lt.key === 'holiday') {
       const pay = Math.round(h * baseRate * 100) / 100;
       rows.push({ label: lt.label, hours: h, ws: h/4, rate: baseRate, mult: 1.0, pay, isShift: false });
@@ -1500,7 +1537,8 @@ function recalculate() {
   if (summaryWs) {
     let summaryTotalWs = 0;
     for (const v of Object.values(summaryWs)) summaryTotalWs += v;
-    const calcTotalWs = totalW;
+    // The ePTR summary covers everything worked in the period, whichever check pays it.
+    const calcTotalWs = totalW + latePaidEntries.reduce((sum, e) => sum + e.hours, 0) / 4;
     if (Math.abs(summaryTotalWs - calcTotalWs) < 0.01) {
       $('crossCheckArea').classList.remove('hidden');
       $('crossCheckText').textContent = `✓ Cross-check passed: ${calcTotalWs.toFixed(2)} W's matches ePTR summary (${summaryTotalWs.toFixed(1)})`;
@@ -1582,7 +1620,10 @@ function auditPaycheck() {
   const cycleWs = (edClinicalHours + getCycleLeaveHours()) / 4;   // 8-week averaging cycle
   const edClinicalWs = edClinicalHours / 4;
   const minLeaveWs = getMinLeaveHours() / 4;
-  const totalLeaveWs = getCycleLeaveHours() / 4;  // for the paid-leave ceiling
+  // The paid-leave ceiling is about what one check pays, so leave that was
+  // processed on another check is not part of it.
+  const latePaidLeave = CYCLE_LEAVE_KEYS.reduce((sum, k) => sum + (latePaidHours[k] || 0), 0);
+  const totalLeaveWs = (getCycleLeaveHours() - latePaidLeave) / 4;
 
   // 1. Missing ET check: if worked ≥1 hour but no ET on ePTR
   if (totalWorkHours >= 1 && leaveHours.education === 0) {
@@ -1603,6 +1644,21 @@ function auditPaycheck() {
       severity: 'red',
       message: `${unknownTrcEntries.length} entr${unknownTrcEntries.length > 1 ? 'ies' : 'y'} with an unrecognised TRC (${unknownHours}h not counted)`,
       detail: `These TRC codes are not in the calculator's table, so their hours are left out of the totals rather than guessed at: ${seen}. Affected rows: ${dates}. Check the code against your ePTR and add it to CONFIG.trcMap.`
+    });
+  }
+
+  // 1b-ii. Rows worked in this period but paid on another check.
+  if (latePaidEntries.length > 0) {
+    const n = latePaidEntries.length;
+    const base = getBaseRate();
+    const amount = latePaidEntries.reduce((sum, e) =>
+      sum + Math.round(e.hours * base * (CONFIG.multipliers[e.payCategory] || 1) * 100) / 100, 0);
+    const list = latePaidEntries.map(e =>
+      `${e.date} ${e.shiftId} (${e.trcRaw}, ${e.hours}h) on the check for the period ending ${e.paidOnPpe.getMonth()+1}/${e.paidOnPpe.getDate()}`).join('; ');
+    issues.push({
+      severity: 'yellow',
+      message: `${n} entr${n > 1 ? 'ies' : 'y'} paid on a different check${amount > 0 ? ` (${fmt(amount)})` : ''}`,
+      detail: `Processed late, so left out of this period's pay: ${list}. Look for an "Adjust" line on that check. It still counts toward your hour requirements for the period you worked it.`
     });
   }
 
@@ -1648,6 +1704,23 @@ function auditPaycheck() {
           detail: `${g.matchedShift.name} should be ${expected}h but ePTR shows ${actual}h (${actual < expected ? 'missing ' + (expected - actual) + 'h' : 'extra ' + (actual - expected) + 'h'}).`
         });
       }
+    }
+  }
+
+  // 3b. Paid for less time than the shift ID says. Shifts are matched on the hours
+  // PAID, so a 12h shift paid as 10h simply matches some 10h shift and looks fine.
+  // The ID is the only record of what was scheduled. Same-length differences are
+  // left alone: a 7p-7a filed under a 2000-0800 ID is routine.
+  for (const g of clinicalShifts) {
+    const id = shiftIdTimes(g.shiftId);
+    if (!id || g.isPartial || g.minStart === null) continue;
+    const idHours = id.end - id.start;
+    if (idHours - g.totalHours > 0.5) {
+      issues.push({
+        severity: 'yellow',
+        message: `Paid ${g.totalHours}h for a ${idHours}h shift on ${g.baseDate}`,
+        detail: `Shift ID "${g.shiftId}" runs ${fmtHour(id.start)}-${fmtHour(id.end)} (${idHours}h), but the ePTR pays ${fmtHour(g.minStart)}-${fmtHour(g.maxEnd)} (${g.totalHours}h). If you worked the full shift, ${idHours - g.totalHours}h are missing.`
+      });
     }
   }
 
@@ -1709,7 +1782,7 @@ function auditPaycheck() {
       issues.push({
         severity: Math.abs(diff) > 100 ? 'red' : 'yellow',
         message: `Pay discrepancy: ${diff > 0 ? '+' : ''}${fmt(diff)}`,
-        detail: `Calculator shows ${fmt(calcPay)} but your paycheck is ${fmt(actualPay)}. ${diff > 0 ? 'You may be underpaid.' : 'Check if extra deductions apply.'}`
+        detail: `Calculator shows ${fmt(calcPay)} but your paycheck is ${fmt(actualPay)}. ${diff > 0 ? 'You may be underpaid.' : 'Look for an "Adjust" line on the paycheck: that is time from an earlier period, processed late. The ePTR for the period you worked it will list it.'}`
       });
     }
   }
